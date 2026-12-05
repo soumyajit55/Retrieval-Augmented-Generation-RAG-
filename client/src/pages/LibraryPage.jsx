@@ -1,310 +1,381 @@
-import { useEffect, useState } from 'react';
-import { useLocation } from 'react-router-dom';
-import { Search, Trash2, Eye, CheckCircle2, Loader2, BarChart2, MessageCircle, Send, X, Bell, Menu, PanelLeftOpen } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
+import { AlertCircle, CheckCircle2, RefreshCw, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { getConversations, getStoredDocuments, askStoredDocument, deleteStoredDocument, getDocumentDownloadUrl, saveConversation } from '../lib/api';
-import LibrarySidebar from '../components/LibrarySidebar';
+import { useLibraryDocuments } from '../hooks/useLibraryDocuments';
+import { useLibraryConversations } from '../hooks/useLibraryConversations';
+import { useLibraryFilters } from '../hooks/useLibraryFilters';
+import LibrarySidebar from '../components/library/LibrarySidebar';
+import LibraryHeader from '../components/library/LibraryHeader';
+import LibraryToolbar from '../components/library/LibraryToolbar';
+import RecentConversations from '../components/library/RecentConversations';
+import DocumentTable from '../components/library/DocumentTable';
+import DocumentGrid from '../components/library/DocumentGrid';
+import ConversationHistory from '../components/library/ConversationHistory';
+import DocumentDetailsDrawer from '../components/library/DocumentDetailsDrawer';
+import DeleteDocumentModal from '../components/library/DeleteDocumentModal';
+import LibraryEmptyState from '../components/library/LibraryEmptyState';
+import LibrarySkeleton from '../components/library/LibrarySkeleton';
 
-function ExpandableAnswer({ answer, className = '' }) {
-  const [expanded, setExpanded] = useState(false);
-  const isLongAnswer = answer.length > 480 || answer.split('\n').length > 8;
-
-  return (
-    <div className={`expandable-answer ${expanded ? 'is-expanded' : ''} ${className}`}>
-      <p className="whitespace-pre-wrap">{answer}</p>
-      {isLongAnswer && (
-        <button type="button" onClick={() => setExpanded((current) => !current)} className="answer-toggle">
-          {expanded ? '...less' : 'more...'}
-        </button>
-      )}
-    </div>
-  );
-}
-
+/**
+ * Primary Second Brain My Library workspace orchestrating documents, previews,
+ * deletions, filtering/search, and persistent multi-turn conversation threads.
+ */
 export default function LibraryPage() {
-  const [isSidebarOpen, setIsSidebarOpen] = useState(() => typeof window === 'undefined' || window.innerWidth >= 1024);
-  const [search, setSearch] = useState('');
-  const { state } = useLocation();
-  const { user } = useAuth();
-  const [documents, setDocuments] = useState([]);
-  const [conversations, setConversations] = useState([]);
-  const [activeDocument, setActiveDocument] = useState(null);
-  const [question, setQuestion] = useState('');
-  const [isAsking, setIsAsking] = useState(false);
-  const [conversationError, setConversationError] = useState('');
-  const [notice, setNotice] = useState(() => state?.result ? `New document added: ${state.fileName}` : '');
+  const { user, logout } = useAuth();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const prefersReducedMotion = useReducedMotion();
 
-  useEffect(() => {
-    let isMounted = true;
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
+  const [selectedDocumentId, setSelectedDocumentId] = useState(null);
+  const [documentToDelete, setDocumentToDelete] = useState(null);
+  const [toast, setToast] = useState(null);
+  const toastTimerRef = useRef(null);
 
-    Promise.all([getStoredDocuments(user.email), getConversations(user.email)])
-      .then(([storedDocuments, storedConversations]) => {
-        if (!isMounted) return;
-        const normalizedConversations = storedConversations.map((conversation) => ({
-          ...conversation,
-          documentId: conversation.document_id || conversation.documentId,
-          createdAt: conversation.created_at || conversation.createdAt,
-        }));
-        const summaries = new Map();
-        normalizedConversations.forEach((conversation) => {
-          if (!summaries.has(conversation.documentId)) summaries.set(conversation.documentId, conversation.answer);
-        });
-        setConversations(normalizedConversations);
-        setDocuments(storedDocuments.map((document) => ({
-          ...document,
-          title: document.name,
-          storageId: document.id,
-          type: document.content_type,
-          size: `${(document.size / 1024 / 1024).toFixed(1)} MB`,
-          pages: 'RAG indexed',
-          status: 'Processed',
-          summary: summaries.get(document.id) || 'Stored document ready for questions.',
-          uploadedAt: document.created_at,
-        })));
-      })
-      .catch((error) => {
-        if (isMounted) setConversationError(error.message || 'Unable to load your library.');
-      });
-
-    return () => { isMounted = false; };
-  }, [user.email]);
-
-  useEffect(() => {
-    if (!notice) return undefined;
-    const timeout = window.setTimeout(() => setNotice(''), 4000);
-    return () => window.clearTimeout(timeout);
-  }, [notice]);
-
-  const filteredDocs = documents.filter(doc => doc.title.toLowerCase().includes(search.toLowerCase()));
-
-  useEffect(() => {
-    const handleResize = () => {
-      if (window.innerWidth >= 1024) setIsSidebarOpen(true);
-    };
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+  const showToast = useCallback((message, tone = 'success') => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    setToast({ id: Date.now(), message, tone });
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 4500);
   }, []);
 
-  const handleDelete = async (document) => {
-    if (document.storageId) {
-      try {
-        await deleteStoredDocument(document.storageId, user.email);
-      } catch {
-        return;
-      }
+  useEffect(() => () => {
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+  }, []);
+
+  const handleAuthError = useCallback(() => {
+    logout();
+    navigate('/login', { replace: true });
+  }, [logout, navigate]);
+
+  const {
+    documents,
+    isLoading: isDocsLoading,
+    error: docsError,
+    deletingId,
+    downloadingId,
+    previewsById,
+    previewLoadingId,
+    refreshDocuments,
+    loadPreview,
+    downloadDocument,
+    deleteDocument,
+  } = useLibraryDocuments(user?.email, { onAuthError: handleAuthError });
+
+  const {
+    conversations,
+    isLoading: isConvsLoading,
+    error: convsError,
+    refreshConversations,
+  } = useLibraryConversations(user?.email, { onAuthError: handleAuthError });
+
+  const {
+    section,
+    fileTypeFilter,
+    sortBy,
+    viewMode,
+    searchQuery,
+    debouncedQuery,
+    isSearchActive,
+    hasActiveFilters,
+    counts,
+    filteredDocuments,
+    visibleDocuments,
+    hasMoreDocuments,
+    filteredConversations,
+    groupedConversations,
+    activeFilterChips,
+    searchInputRef,
+    setSortBy,
+    setViewMode,
+    setSearchQuery,
+    selectSection,
+    selectFileTypeFilter,
+    resetFilters,
+    loadMore,
+  } = useLibraryFilters({ documents, conversations });
+
+  const selectedDocument = useMemo(
+    () => documents.find((doc) => doc.id === selectedDocumentId) || null,
+    [documents, selectedDocumentId],
+  );
+
+  const relatedConversationsForSelectedDoc = useMemo(() => {
+    if (!selectedDocument) return [];
+    return conversations.filter((conv) => {
+      const ids = conv.documentIds || [];
+      return ids.includes(selectedDocument.id) || conv.documentId === selectedDocument.id;
+    });
+  }, [conversations, selectedDocument]);
+
+  const handleSelectDocument = useCallback((doc) => {
+    if (!doc) return;
+    setSelectedDocumentId(doc.id);
+    loadPreview(doc);
+  }, [loadPreview]);
+
+  const handleOpenConversation = useCallback((conversation) => {
+    const targetId = conversation?.threadId || conversation?.id;
+    if (!targetId) return;
+    setSelectedDocumentId(null);
+    navigate(`/chat/${encodeURIComponent(targetId)}`, {
+      state: { fromLibrary: true },
+    });
+  }, [navigate]);
+
+  const handleContinueLatestChatForDocument = useCallback((doc) => {
+    if (!doc) return;
+    const latest = conversations.find((conv) => {
+      const ids = conv.documentIds || [];
+      return ids.includes(doc.id) || conv.documentId === doc.id;
+    });
+    if (latest) {
+      handleOpenConversation(latest);
+    } else {
+      handleSelectDocument(doc);
     }
+  }, [conversations, handleOpenConversation, handleSelectDocument]);
 
-    setDocuments((currentDocuments) => currentDocuments.filter((item) => item.id !== document.id));
-    setConversations((currentConversations) => currentConversations.filter((item) => item.documentId !== document.id));
-    if (activeDocument?.id === document.id) {
-      setActiveDocument(null);
-    }
-  };
-
-  const handleContinue = (document) => {
-    setActiveDocument(document);
-    setQuestion('');
-    setConversationError('');
-    setNotice(`Continuing chat for ${document.title}`);
-  };
-
-  const handleAsk = async (event) => {
-    event.preventDefault();
-    if (!activeDocument || !question.trim()) return;
-
-    setIsAsking(true);
-    setConversationError('');
+  const handleDownloadDocument = useCallback(async (doc) => {
     try {
-      const result = await askStoredDocument(activeDocument.storageId, user.email, question.trim());
-      const conversation = await saveConversation({
-        owner_email: user.email,
-        document_id: activeDocument.id,
-        fileName: activeDocument.title,
-        question: question.trim(),
-        answer: result.answer,
-        citations: result.citations || [],
-      });
-      setConversations((currentConversations) => [{
-        ...conversation,
-        documentId: conversation.document_id || conversation.documentId || activeDocument.id,
-        createdAt: conversation.created_at || conversation.createdAt,
-      }, ...currentConversations]);
-      setQuestion('');
-    } catch (error) {
-      setConversationError(error.message || 'Unable to continue this conversation.');
-    } finally {
-      setIsAsking(false);
+      await downloadDocument(doc);
+      showToast(`Downloaded ${doc.name || 'document'}`);
+    } catch (err) {
+      showToast(err?.message || 'Unable to download this document.', 'error');
     }
-  };
+  }, [downloadDocument, showToast]);
+
+  const handleConfirmDelete = useCallback(async (doc) => {
+    if (!doc) return;
+    try {
+      await deleteDocument(doc);
+      queryClient.invalidateQueries({ queryKey: ['documents', user?.email] });
+      queryClient.invalidateQueries({ queryKey: ['conversations', user?.email] });
+      if (selectedDocumentId === doc.id) {
+        setSelectedDocumentId(null);
+      }
+      setDocumentToDelete(null);
+      showToast(`${doc.name || 'Document'} removed from library. Conversations preserved.`);
+    } catch (err) {
+      showToast(err?.message || 'Unable to delete document.', 'error');
+    }
+  }, [deleteDocument, queryClient, user, selectedDocumentId, showToast]);
+
+  const handleRetryLoad = useCallback(() => {
+    refreshDocuments();
+    refreshConversations();
+  }, [refreshDocuments, refreshConversations]);
+
+  const isInitialLoading = (isDocsLoading || isConvsLoading) && documents.length === 0 && conversations.length === 0;
+  const loadError = docsError || convsError;
+  const isCompletelyEmpty = !isInitialLoading && !loadError && documents.length === 0 && conversations.length === 0;
+  const filesSectionHeading = section === 'recent' ? 'Recent uploads (Last 7 days)' : 'All files';
 
   return (
-    <div className="min-h-screen bg-[#07111E] text-white flex">
-      {notice && (
-        <div className="library-toast" role="status" aria-live="polite">
-          <Bell className="w-4 h-4" />
-          <span>{notice}</span>
-          <button type="button" onClick={() => setNotice('')} aria-label="Dismiss notification"><X className="w-3.5 h-3.5" /></button>
-        </div>
-      )}
-      <LibrarySidebar isOpen={isSidebarOpen} onClose={() => setIsSidebarOpen(false)} documents={documents} onRecentUpload={handleContinue} />
+    <div className="relative flex min-h-[calc(100vh-72px)] w-full bg-surface text-on-surface">
+      {/* Toast Notification */}
+      <AnimatePresence>
+        {toast && (
+          <motion.div
+            key={toast.id}
+            role="status"
+            initial={prefersReducedMotion ? false : { opacity: 0, y: -10, scale: 0.98 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={prefersReducedMotion ? undefined : { opacity: 0, y: -8, scale: 0.98 }}
+            transition={{ duration: prefersReducedMotion ? 0.01 : 0.18, ease: [0.22, 1, 0.36, 1] }}
+            className={`fixed top-20 right-4 z-50 flex max-w-sm items-center gap-2.5 rounded-[10px] border px-3.5 py-2.5 shadow-2xl ${
+              toast.tone === 'error'
+                ? 'border-[#D97770]/45 bg-surface-container text-[#E58C86]'
+                : 'border-outline bg-surface-container text-on-surface'
+            }`}
+          >
+            {toast.tone === 'error' ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-[#E58C86]" />
+            ) : (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-accent" />
+            )}
+            <span className="font-body text-[13px]">{toast.message}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss notification"
+              className="ml-auto inline-flex h-6 w-6 items-center justify-center rounded text-on-surface-variant hover:text-on-surface cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Collapsible Workspace Sidebar (Desktop + Mobile Drawer) */}
+      <LibrarySidebar
+        isCollapsed={isSidebarCollapsed}
+        onCollapseDesktop={() => setIsSidebarCollapsed(true)}
+        isMobileOpen={isMobileSidebarOpen}
+        onCloseMobile={() => setIsMobileSidebarOpen(false)}
+        counts={counts}
+        section={section}
+        fileTypeFilter={fileTypeFilter}
+        recentConversations={conversations}
+        onSelectSection={selectSection}
+        onSelectFileType={selectFileTypeFilter}
+        onSelectConversation={handleOpenConversation}
+      />
 
       {/* Main Content Area */}
-      <main className="min-w-0 flex-1 p-6 md:p-8 overflow-y-auto space-y-6 transition-[width] duration-300 ease-in-out">
-        {/* Header */}
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <button type="button" onClick={() => setIsSidebarOpen((current) => !current)} className="p-2 rounded-lg bg-[#122438] text-cyan-300 hover:text-white transition" title={isSidebarOpen ? 'Close sidebar' : 'Open sidebar'} aria-label={isSidebarOpen ? 'Close sidebar' : 'Open sidebar'}>
-              {isSidebarOpen ? <Menu className="w-5 h-5" /> : <PanelLeftOpen className="w-5 h-5" />}
-            </button>
-            <div>
-              <h1 className="text-2xl font-bold text-brand-accent">My Library</h1>
-              <p className="text-xs text-gray-400">All your notes, PDFs, and files. Explained when you need them.</p>
-            </div>
-          </div>
-          
-          <div className="flex items-center gap-3">
-            <div className="relative">
-              <Search className="w-4 h-4 text-gray-400 absolute left-3 top-2.5" />
-              <input
-                type="text"
-                placeholder="Search documents..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                className="pl-9 pr-4 py-1.5 bg-[#0D1B2A] border border-cyan-950 rounded-xl text-xs text-white placeholder-gray-500 focus:outline-none focus:border-brand-accent"
-              />
-            </div>
-            <select className="bg-[#0D1B2A] border border-cyan-950 text-xs rounded-xl px-3 py-2 text-gray-300 focus:outline-none">
-              <option>Sort by: Recent</option>
-              <option>Sort by: Name</option>
-            </select>
-          </div>
-        </div>
+      <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
+        <div className="mx-auto flex w-full max-w-6xl flex-col gap-7">
+          <LibraryHeader
+            fileCount={counts.all}
+            conversationCount={counts.conversations}
+            section={section}
+            isSidebarCollapsed={isSidebarCollapsed}
+            onExpandDesktopSidebar={() => setIsSidebarCollapsed(false)}
+            onOpenMobileSidebar={() => setIsMobileSidebarOpen(true)}
+          />
 
-        {state?.result && (
-          <section className="bg-[#0B1A2C] border border-cyan-800/70 rounded-2xl p-5 space-y-4">
-            <div>
-              <p className="text-[10px] uppercase tracking-widest text-cyan-400">RAG answer</p>
-              <h2 className="text-sm font-bold text-white mt-1">{state.fileName}</h2>
-            </div>
-            <ExpandableAnswer answer={state.result.answer} className="text-sm text-gray-200" />
-            {state.result.citations?.length > 0 && (
-              <div className="space-y-2">
-                <p className="text-[10px] uppercase tracking-widest text-gray-500">Sources</p>
-                {state.result.citations.map((citation) => (
-                  <ExpandableAnswer
-                    key={citation.chunk_id}
-                    answer={citation.text_snippet}
-                    className="source-expandable text-[11px] text-gray-400 border-l-2 border-cyan-700 pl-3"
-                  />
-                ))}
-              </div>
-            )}
-          </section>
-        )}
-
-        {activeDocument && (
-          <section className="bg-[#0B1A2C] border border-cyan-700 rounded-2xl p-5 space-y-4">
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <p className="text-[10px] uppercase tracking-widest text-cyan-400">Continue conversation</p>
-                <h2 className="text-sm font-bold text-white mt-1">{activeDocument.title}</h2>
-              </div>
-              <button onClick={() => setActiveDocument(null)} className="text-gray-500 hover:text-white" aria-label="Close conversation">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="max-h-64 overflow-y-auto space-y-3">
-              {conversations.filter((conversation) => conversation.documentId === activeDocument.id).map((conversation) => (
-                <div key={conversation.id} className="border-t border-cyan-950/60 pt-3 space-y-1">
-                  <p className="conversation-question text-xs"><span className="font-semibold">Q:</span> {conversation.question}</p>
-                  <ExpandableAnswer answer={conversation.answer} className="conversation-answer text-xs" />
-                </div>
-              ))}
-            </div>
-            <form onSubmit={handleAsk} className="flex gap-2">
-              <input
-                value={question}
-                onChange={(event) => setQuestion(event.target.value)}
-                placeholder="Ask a follow-up question..."
-                disabled={isAsking}
-                className="flex-1 bg-[#0E2034] border border-cyan-900/60 rounded-xl px-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-brand-accent disabled:opacity-60"
-              />
-              <button type="submit" disabled={isAsking || !question.trim()} className="px-3 rounded-xl bg-[#D1B860] text-gray-950 disabled:opacity-40" aria-label="Send question">
-                {isAsking ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-              </button>
-            </form>
-            {conversationError && <p className="text-xs text-red-300">{conversationError}</p>}
-          </section>
-        )}
-
-        {/* Documents Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredDocs.map((doc) => (
+          {/* API Error Banner with Retry */}
+          {loadError && !isInitialLoading && (
             <div
-              key={doc.id}
-              className="bg-[#0B1A2C] border border-cyan-950 rounded-2xl p-4 flex flex-col justify-between space-y-3 hover:border-cyan-800/60 transition shadow-lg"
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[#D97770]/40 bg-[#D97770]/10 px-4 py-3"
             >
-              <div>
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-gray-200 truncate max-w-[180px]">{doc.title}</span>
-                  </div>
-                  {doc.status === 'Processed' ? (
-                    <span className="flex items-center gap-1 text-[10px] text-green-400">
-                      <CheckCircle2 className="w-3 h-3" /> Processed
-                    </span>
+              <div className="flex items-center gap-2.5 text-[#E58C86]">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span className="font-body text-[13.5px]">{loadError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleRetryLoad}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-[8px] border border-outline bg-surface-container px-3 py-1 font-label text-[12px] font-medium text-on-surface hover:bg-surface-container-high cursor-pointer"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Retry</span>
+              </button>
+            </div>
+          )}
+
+          {isInitialLoading ? (
+            <LibrarySkeleton />
+          ) : isCompletelyEmpty ? (
+            <LibraryEmptyState variant="empty" />
+          ) : (
+            <>
+              <LibraryToolbar
+                searchQuery={searchQuery}
+                onSearchChange={setSearchQuery}
+                searchInputRef={searchInputRef}
+                fileTypeFilter={fileTypeFilter}
+                onFileTypeChange={selectFileTypeFilter}
+                sortBy={sortBy}
+                onSortChange={setSortBy}
+                viewMode={viewMode}
+                onViewModeChange={setViewMode}
+                counts={counts}
+                activeFilterChips={activeFilterChips}
+                onResetFilters={resetFilters}
+                hideViewControls={section === 'conversations'}
+              />
+
+              {section === 'conversations' ? (
+                <ConversationHistory
+                  groupedConversations={groupedConversations}
+                  searchQuery={debouncedQuery}
+                  onContinueConversation={handleOpenConversation}
+                  onResetSearch={() => setSearchQuery('')}
+                />
+              ) : (
+                <div className="flex flex-col gap-8">
+                  {/* Continue Studying Strip (when not actively filtering) OR Matching Conversations when searching */}
+                  {!hasActiveFilters ? (
+                    <RecentConversations
+                      conversations={conversations}
+                      onContinueConversation={handleOpenConversation}
+                      onViewAllConversations={() => selectSection('conversations')}
+                    />
                   ) : (
-                    <span className="flex items-center gap-1 text-[10px] text-yellow-400 animate-pulse">
-                      <Loader2 className="w-3 h-3 animate-spin" /> Processing...
-                    </span>
+                    isSearchActive && filteredConversations.length > 0 && (
+                      <RecentConversations
+                        conversations={filteredConversations}
+                        searchQuery={debouncedQuery}
+                        onContinueConversation={handleOpenConversation}
+                        onViewAllConversations={() => selectSection('conversations')}
+                      />
+                    )
+                  )}
+
+                  {/* Primary Document List or Grid */}
+                  {filteredDocuments.length > 0 ? (
+                    viewMode === 'grid' ? (
+                      <DocumentGrid
+                        documents={visibleDocuments}
+                        totalCount={filteredDocuments.length}
+                        conversations={conversations}
+                        selectedDocumentId={selectedDocumentId}
+                        searchQuery={debouncedQuery}
+                        heading={filesSectionHeading}
+                        hasMore={hasMoreDocuments}
+                        onLoadMore={loadMore}
+                        onSelectDocument={handleSelectDocument}
+                        onContinueLatestChat={handleContinueLatestChatForDocument}
+                        onDownloadDocument={handleDownloadDocument}
+                        onRequestDelete={(doc) => setDocumentToDelete(doc)}
+                      />
+                    ) : (
+                      <DocumentTable
+                        documents={visibleDocuments}
+                        totalCount={filteredDocuments.length}
+                        conversations={conversations}
+                        selectedDocumentId={selectedDocumentId}
+                        searchQuery={debouncedQuery}
+                        heading={filesSectionHeading}
+                        hasMore={hasMoreDocuments}
+                        onLoadMore={loadMore}
+                        onSelectDocument={handleSelectDocument}
+                        onContinueLatestChat={handleContinueLatestChatForDocument}
+                        onDownloadDocument={handleDownloadDocument}
+                        onRequestDelete={(doc) => setDocumentToDelete(doc)}
+                      />
+                    )
+                  ) : hasActiveFilters ? (
+                    <LibraryEmptyState variant="filtered" onResetFilters={resetFilters} />
+                  ) : (
+                    <LibraryEmptyState variant="empty" />
                   )}
                 </div>
-
-                <p className="text-[11px] text-gray-400 mt-2 line-clamp-2">
-                  {doc.summary}
-                </p>
-                <div className="text-[10px] text-gray-500 mt-2 flex gap-3">
-                  <span>{doc.size}</span>
-                  <span>•</span>
-                  <span>{doc.pages}</span>
-                </div>
-              </div>
-
-              {/* Card Actions */}
-              <div className="flex items-center justify-between pt-2 border-t border-cyan-950/60">
-                <button
-                  onClick={() => doc.storageId && window.open(getDocumentDownloadUrl(doc.storageId, user.email), '_blank', 'noopener,noreferrer')}
-                  disabled={!doc.storageId}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[#12253B] hover:bg-cyan-900/40 rounded-lg text-xs font-semibold text-cyan-300 transition disabled:opacity-40"
-                >
-                  <Eye className="w-3.5 h-3.5" /> View
-                </button>
-                <button
-                  onClick={() => handleContinue(doc)}
-                  disabled={!doc.storageId}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-[#12253B] hover:bg-cyan-900/40 rounded-lg text-xs font-semibold text-cyan-300 transition disabled:opacity-40"
-                >
-                  <MessageCircle className="w-3.5 h-3.5" /> Chat
-                </button>
-                <button onClick={() => handleDelete(doc)} className="p-1.5 text-gray-500 hover:text-red-400 transition" aria-label={`Delete ${doc.title}`}>
-                  <Trash2 className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="analytics-card analytics-card-compact text-gray-950 rounded-2xl shadow-xl">
-          <div className="analytics-compact-chart">
-            <div className="w-14 h-14 rounded-full border-4 border-yellow-700 border-t-red-600 border-r-blue-600 border-l-green-600"></div>
-            <BarChart2 className="w-4 h-4 absolute text-gray-900" />
-          </div>
-          <div>
-            <h3 className="text-xs font-black">Analytics</h3>
-            <p className="text-[9px] font-semibold text-gray-700">{documents.length} files indexed</p>
-          </div>
+              )}
+            </>
+          )}
         </div>
       </main>
+
+      {/* Document Details & Preview Drawer */}
+      <DocumentDetailsDrawer
+        document={selectedDocument}
+        isOpen={Boolean(selectedDocument)}
+        onClose={() => setSelectedDocumentId(null)}
+        preview={selectedDocument ? previewsById[selectedDocument.id] : null}
+        isPreviewLoading={Boolean(selectedDocument && previewLoadingId === selectedDocument.id)}
+        isDownloading={Boolean(selectedDocument && downloadingId === selectedDocument.id)}
+        relatedConversations={relatedConversationsForSelectedDoc}
+        onDownload={handleDownloadDocument}
+        onRequestDelete={(doc) => setDocumentToDelete(doc)}
+        onContinueConversation={handleOpenConversation}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <DeleteDocumentModal
+        document={documentToDelete}
+        isOpen={Boolean(documentToDelete)}
+        isDeleting={Boolean(documentToDelete && deletingId === documentToDelete.id)}
+        onClose={() => setDocumentToDelete(null)}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

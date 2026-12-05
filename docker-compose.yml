@@ -1,0 +1,29 @@
+services:
+  rag-backend:
+    build:
+      context: ./rag_backend
+      dockerfile: Dockerfile
+    container_name: rag-backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./rag_backend/.env
+    volumes:
+      - ./rag_backend/document_storage:/app/document_storage
+    restart: unless-stopped
+
+  # Optional local MongoDB for teammates who don't use MongoDB Atlas.
+  # Start with: docker compose --profile local-mongo up --build
+  mongo:
+    image: mongo:7
+    container_name: rag-mongo
+    profiles:
+      - local-mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+    restart: unless-stopped
+
+volumes:
+  mongo_data:

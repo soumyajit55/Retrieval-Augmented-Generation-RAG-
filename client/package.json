@@ -10,10 +10,24 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "@chakra-ui/react": "^3.38.0",
+    "@emotion/react": "^11.14.0",
+    "@tanstack/react-query": "^5.108.5",
+    "@tanstack/react-virtual": "^3.14.32",
+    "dompurify": "^3.5.1",
+    "framer-motion": "^15.0.1",
+    "katex": "^0.19.1",
     "lucide-react": "^1.46.0",
+    "mammoth": "^1.13.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "react-router-dom": "^7.18.3"
+    "react-dropzone": "^20.2.1",
+    "react-markdown": "^10.1.0",
+    "react-pdf": "^11.1.0",
+    "react-router-dom": "^7.18.3",
+    "rehype-katex": "^7.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
